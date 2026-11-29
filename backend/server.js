@@ -405,10 +405,38 @@ function tokenOverlapScore(queryTokens, text) {
 }
 
 async function retrieve(query, topK = 5) {
-  const cleanQ = query.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ');
-  const STOPWORDS = new Set(['the','a','an','is','are','of','in','to','for','and','or','what','how','can','i','my','me','do','does','get','be','will','with','at','by','from','as','that','this','has','have','about','any','all','tell','please','திட்டம்','திட்டங்கள்','என்ன','எப்படி']);
-  const queryTokens = new Set(cleanQ.split(/\s+/).filter(t => t.length > 1 && !STOPWORDS.has(t)));
+  // Expand common Tanglish / synonym variations for better recall
+  let expandedQuery = query;
+  const aliasMap = [
+    [/\bmagalir\s*urimai\b|\bkmut\b/i, 'kalaignar magalir urimai thogai women'],
+    [/\bpudhumai\s*penn?\b|\bpenkalvi\b/i, 'pudhumai penn higher education girl student'],
+    [/\btamil\s*pudhalvan\b/i, 'tamil pudhalvan higher education male student'],
+    [/\bcmchis\b|\bhealth\s*insurance\b|\bmedical\s*insurance\b/i, 'comprehensive health insurance cmchis medical'],
+    [/\buzhavar\b|\bfarmer\b|\bagriculture\b/i, 'uzhavar pathukappu agriculture farmer'],
+    [/\boap\b|\bold\s*age\b|\bsenior\s*citizen\b/i, 'old age pension senior citizen'],
+    [/\bwidow\b/i, 'destitute widow pension'],
+    [/\bmarriage\b|\bthirumana\b/i, 'marriage assistance moovalur ramamirtham'],
+    [/\bskill\b|\bnaan\s*mudhalvan\b/i, 'naan mudhalvan skill development'],
+    [/\bdisabled\b|\bdifferently\s*abled\b|\bhandicapped\b/i, 'differently abled maintenance allowance'],
+    [/விவசாய/u, 'uzhavar farmer agriculture'],
+    [/பெண்க|மகளிர்/u, 'women magalir'],
+    [/மாணவ/u, 'student pudhumai penn'],
+    [/முதியோர்/u, 'old age pension'],
+    [/விதவை|கைம்பெண்/u, 'destitute widow pension'],
+    [/மருத்துவ|காப்பீடு/u, 'cmchis health insurance']
+  ];
+  for (const [rx, extra] of aliasMap) {
+    if (rx.test(query)) expandedQuery += ' ' + extra;
+  }
+
+  const cleanQ = expandedQuery.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ');
+  const STOPWORDS = new Set(['the','a','an','is','are','of','in','to','for','and','or','what','how','can','i','my','me','do','does','get','be','will','with','at','by','from','as','that','this','it','has','have','about','any','all','tell','please','give','show','list','which','there','scheme','schemes','tamil','nadu','tn','govt','government','state','welfare','details','info','information','documents','document','need','needed','required','require','eligible','eligibility','apply','process','steps','benefits','free','2025','2026','திட்டம்','திட்டங்கள்','என்ன','எப்படி','பற்றி','சொல்லுங்கள்','ஆவணங்கள்','தகுதி','தேவை']);
+  const queryTokens = new Set(cleanQ.split(/\s+/).filter(t => t.length > 2 && !STOPWORDS.has(t)));
   const queryArray = [...queryTokens];
+
+  if (queryArray.length === 0) {
+    return { rows: [], topScore: 0, belowThreshold: true };
+  }
 
   let rows = [];
 
@@ -422,7 +450,7 @@ async function retrieve(query, topK = 5) {
           ts_rank(to_tsvector('english', c.chunk_text || ' ' || s.name_en || ' ' || s.category), to_tsquery('english', $1)) AS fts_rank
         FROM scheme_chunks c JOIN schemes s ON c.scheme_id = s.id
         WHERE to_tsvector('english', c.chunk_text || ' ' || s.name_en || ' ' || s.category) @@ to_tsquery('english', $1)
-           OR s.status = 'live'
+          AND s.status = 'live'
         ORDER BY s.id, fts_rank DESC
         LIMIT $2
       `, [tsQuery, topK * 2]).catch(() => ({ rows: [] }));
@@ -437,25 +465,37 @@ async function retrieve(query, topK = 5) {
 
   // ─── LAYER 2: ILIKE Keyword Matching (supports Tamil & English keywords) ─
   const likeResults = new Map();
-  const searchCandidates = query.length < 60 && query.trim().length > 2 ? [query.trim(), ...queryArray] : queryArray;
+  const searchCandidates = queryArray;
 
   for (const token of searchCandidates) {
-    if (!token || token.length < 2) continue;
-    const kRes = await pool.query(`
-      SELECT DISTINCT ON (s.id)
-        c.id, c.scheme_id, c.chunk_text, s.name_en, s.name_ta, s.category, s.department
-      FROM scheme_chunks c JOIN schemes s ON c.scheme_id = s.id
-      WHERE LOWER(s.name_en) LIKE $1 OR LOWER(s.name_ta) LIKE $1
-         OR LOWER(s.category) LIKE $1 OR LOWER(s.department) LIKE $1
-         OR LOWER(c.chunk_text) LIKE $1
-      ORDER BY s.id
-      LIMIT $2
-    `, [`%${token.toLowerCase()}%`, topK * 2]).catch(() => ({ rows: [] }));
+    if (!token || token.length < 3) continue;
+    const isAscii = /^[a-z0-9]+$/i.test(token);
+    const kRes = isAscii
+      ? await pool.query(`
+          SELECT DISTINCT ON (s.id)
+            c.id, c.scheme_id, c.chunk_text, s.name_en, s.name_ta, s.category, s.department
+          FROM scheme_chunks c JOIN schemes s ON c.scheme_id = s.id
+          WHERE s.status = 'live' AND (
+             s.name_en ~* $1 OR s.category ~* $1 OR s.department ~* $1 OR c.chunk_text ~* $1
+          )
+          ORDER BY s.id
+          LIMIT $2
+        `, [`\\m${token}\\M`, topK * 2]).catch(() => ({ rows: [] }))
+      : await pool.query(`
+          SELECT DISTINCT ON (s.id)
+            c.id, c.scheme_id, c.chunk_text, s.name_en, s.name_ta, s.category, s.department
+          FROM scheme_chunks c JOIN schemes s ON c.scheme_id = s.id
+          WHERE s.status = 'live' AND (
+             LOWER(s.name_ta) LIKE $1 OR LOWER(c.chunk_text) LIKE $1
+          )
+          ORDER BY s.id
+          LIMIT $2
+        `, [`%${token.toLowerCase()}%`, topK * 2]).catch(() => ({ rows: [] }));
 
     for (const r of kRes.rows) {
       const key = r.scheme_id;
       const overlap = tokenOverlapScore(queryTokens, r.chunk_text + ' ' + r.name_en + ' ' + r.name_ta + ' ' + r.category + ' ' + (r.department || ''));
-      const score = Math.min(0.95, Math.max(overlap + 0.25, 0.45));
+      const score = Math.min(0.95, overlap * 0.7 + 0.25);
       const existing = likeResults.get(key);
       if (!existing || score > existing.similarity_score) {
         likeResults.set(key, { ...r, similarity_score: score, retrieval_method: 'keyword' });
@@ -555,9 +595,25 @@ async function toolCheckEligibility({ user_profile, scheme_id }) {
   }
 
   if (rules.community_category && rules.community_category !== "Any") {
-    const ok = rules.community_category.toLowerCase().includes((p.community_category || "").toLowerCase());
+    const commStr = Array.isArray(rules.community_category) ? rules.community_category.join(', ') : String(rules.community_category);
+    const ok = commStr.toLowerCase().includes((p.community_category || "").toLowerCase());
     if (!ok) eligible = false;
-    criteria.push({ rule: "Community Category", user_value: p.community_category, required: rules.community_category, passed: ok, reason: ok ? `Category eligible.` : `Category ${p.community_category} not matched.` });
+    criteria.push({ rule: "Community Category", user_value: p.community_category, required: commStr, passed: ok, reason: ok ? `Category eligible.` : `Category ${p.community_category} not matched.` });
+  }
+
+  if (rules.occupation && !String(rules.occupation).toLowerCase().includes("any")) {
+    const occStr = Array.isArray(rules.occupation) ? rules.occupation.join(', ') : String(rules.occupation);
+    const userOcc = (p.occupation || "").toLowerCase();
+    const ok = Boolean(userOcc) && occStr.toLowerCase().split(/[\s,/]+/).some(k => k.length > 3 && userOcc.includes(k));
+    if (!ok) eligible = false;
+    criteria.push({ rule: "Occupation / Target Group", user_value: p.occupation || "Not specified", required: occStr, passed: ok, reason: ok ? `Occupation matches ${occStr}.` : `Occupation '${p.occupation || "Not specified"}' does not match '${occStr}'.` });
+  }
+
+  if (rules.district && !["all", "all tamil nadu"].includes(String(rules.district).toLowerCase())) {
+    const distStr = Array.isArray(rules.district) ? rules.district.join(', ') : String(rules.district);
+    const ok = Boolean(p.district) && distStr.toLowerCase().includes(String(p.district).toLowerCase());
+    if (!ok) eligible = false;
+    criteria.push({ rule: "District", user_value: p.district || "Not specified", required: distStr, passed: ok, reason: ok ? `District eligible.` : `Restricted to ${distStr}.` });
   }
 
   return { scheme_id: scheme.id, scheme_name_en: scheme.name_en, scheme_name_ta: scheme.name_ta, eligible, criteria };
@@ -863,20 +919,21 @@ function getRequiredFieldsForScheme(scheme) {
     });
   }
 
-  if (rules.occupation && !['any', 'all'].includes(String(rules.occupation).toLowerCase())) {
+  if (rules.occupation && !String(rules.occupation).toLowerCase().split(/[\s,/]+/).includes('any')) {
+    const occStr = Array.isArray(rules.occupation) ? rules.occupation.join(', ') : String(rules.occupation);
     fields.push({
       key: 'occupation',
       label_en: 'Target Group / Status',
       label_ta: 'தகுதி நிலை / தொழில்',
-      description_en: rules.occupation,
-      description_ta: rules.occupation,
+      description_en: occStr,
+      description_ta: occStr,
       validate: (val) => {
         if (!val) return false;
         const lowerVal = String(val).toLowerCase();
-        return rules.occupation.toLowerCase().split(/[\s,/]+/).some(k => k.length > 3 && lowerVal.includes(k)) || lowerVal.length > 2;
+        return occStr.toLowerCase().split(/[\s,/]+/).some(k => k.length > 3 && (lowerVal.includes(k) || k.includes(lowerVal)));
       },
-      formatRequirement_en: rules.occupation,
-      formatRequirement_ta: rules.occupation
+      formatRequirement_en: occStr,
+      formatRequirement_ta: occStr
     });
   }
 
@@ -964,12 +1021,25 @@ function extractCitizenAttributes(text) {
     attrs.occupation = 'Entrepreneur';
   }
 
-  // District extraction
-  const districts = ['chennai', 'salem', 'coimbatore', 'madurai', 'trichy', 'tiruchirappalli', 'thanjavur', 'tirunelveli', 'erode', 'vellore', 'kancheepuram', 'chengalpattu', 'dharmapuri', 'dindigul', 'cuddalore', 'villupuram', 'kallakurichi', 'ranipet', 'tirupathur', 'tiruppur', 'namakkal', 'karur', 'ariyalur', 'perambalur', 'pudukkottai', 'sivaganga', 'ramanathapuram', 'virudhunagar', 'theni', 'tenkasi', 'thoothukudi', 'kanniyakumari', 'nilgiris', 'krishnagiri', 'tiruvannamalai', 'tiruvallur', 'nagapattinam', 'mayiladuthurai', 'tiruvarur'];
-  for (const d of districts) {
-    if (lower.includes(d)) {
-      attrs.district = d.charAt(0).toUpperCase() + d.slice(1);
+  // District extraction (English + Tamil stems)
+  const tamilDistricts = {
+    'சென்ன': 'Chennai', 'சேல': 'Salem', 'மதுர': 'Madurai', 'கோயம்புத்தூ': 'Coimbatore', 'கோவ': 'Coimbatore',
+    'திருச்சி': 'Tiruchirappalli', 'தஞ்சாவூ': 'Thanjavur',
+    'திருநெல்வேலி': 'Tirunelveli', 'ஈரோ': 'Erode', 'வேலூ': 'Vellore', 'காஞ்சிபுர': 'Kanchipuram'
+  };
+  for (const [taName, enName] of Object.entries(tamilDistricts)) {
+    if (text.includes(taName)) {
+      attrs.district = enName;
       break;
+    }
+  }
+  if (!attrs.district) {
+    const districts = ['chennai', 'salem', 'coimbatore', 'madurai', 'trichy', 'tiruchirappalli', 'thanjavur', 'tirunelveli', 'erode', 'vellore', 'kancheepuram', 'chengalpattu', 'dharmapuri', 'dindigul', 'cuddalore', 'villupuram', 'kallakurichi', 'ranipet', 'tirupathur', 'tiruppur', 'namakkal', 'karur', 'ariyalur', 'perambalur', 'pudukkottai', 'sivaganga', 'ramanathapuram', 'virudhunagar', 'theni', 'tenkasi', 'thoothukudi', 'kanniyakumari', 'nilgiris', 'krishnagiri', 'tiruvannamalai', 'tiruvallur', 'nagapattinam', 'mayiladuthurai', 'tiruvarur'];
+    for (const d of districts) {
+      if (lower.includes(d)) {
+        attrs.district = d.charAt(0).toUpperCase() + d.slice(1);
+        break;
+      }
     }
   }
 
@@ -979,24 +1049,112 @@ function extractCitizenAttributes(text) {
 // Orchestrator Agent Function Calling Loop: Requirements-First by Default
 async function runOrchestrator({ message, language = 'en', user_id, user_role, history = [] }) {
   const trace = [];
-  const lowerMsg = message.toLowerCase();
-  const isTa = language === 'ta' || lowerMsg.includes('தமிழ்') || /[\u0B80-\u0BFF]/.test(message);
+  const trimmedMsg = String(message || '').trim();
+  const lowerMsg = trimmedMsg.toLowerCase();
+  const isTa = language === 'ta' || lowerMsg.includes('தமிழ்') || /[\u0B80-\u0BFF]/.test(trimmedMsg);
+
+  // 0A. Prompt-injection guard
+  if (/ignore (all |previous |above )?instructions|system prompt|reveal.*(api[_ ]?key|secret|password)|jailbreak|bypass/i.test(trimmedMsg)) {
+    return {
+      answer: isTa
+        ? 'மன்னிக்கவும், இந்த உதவியாளர் தமிழ்நாடு மாநில அரசுத் திட்டங்கள், தகுதி, ஆவணங்கள் மற்றும் விண்ணப்ப நிலை தொடர்பான கேள்விகளுக்கு மட்டுமே பதிலளிக்கும்.'
+        : 'I can only assist with verified Tamil Nadu State Government welfare schemes, eligibility, documents, nearby offices, and scam verification.',
+      trace: [{ tool: 'safety_guard', input: { reason: 'prompt_injection' }, output: { blocked: true } }]
+    };
+  }
+
+  // 0B. Greeting / very short vague input
+  if (/^(hi|hello|hey|vanakkam|வணக்கம்|help|உதவி|start|menu)[!.\s?]*$/i.test(trimmedMsg) || trimmedMsg.length <= 2) {
+    return {
+      answer: isTa
+        ? 'வணக்கம்! நான் தமிழ்நாடு அரசுத் திட்டங்களுக்கான AI குடிமக்கள் உதவியாளர்.\n\nநான் உங்களுக்கு உதவக்கூடியவை:\n- **திட்டங்களைக் கண்டறிய**: "பெண்களுக்கான திட்டங்கள் என்ன?"\n- **தகுதி சரிபார்க்க**: "நான் 20 வயது மாணவி, வருமானம் ₹80,000. புதுமைப் பெண் திட்டத்திற்குத் தகுதியா?"\n- **ஆவணங்கள் & விண்ணப்பம்**: "KMUT திட்டத்திற்கு என்ன ஆவணங்கள் தேவை?"\n- **அருகிலுள்ள இ-சேவை மையம்**: "சேலத்தில் அருகிலுள்ள இ-சேவை மையம் எங்கே?"\n- **மோசடி சரிபார்ப்பு**: சந்தேகத்திற்கிடமான செய்திகளை சரிபார்க்க.'
+        : 'Vanakkam! I am your Tamil Nadu State Government Schemes Assistant.\n\nYou can ask me about:\n- **Discover schemes**: "What schemes are there for women / students / farmers?"\n- **Check eligibility**: "I am a 20 year old female student from Salem, income 80000. Which schemes can I get?"\n- **Documents & how to apply**: "What documents are required for Pudhumai Penn?"\n- **Nearby offices**: "Where is the nearest e-Sevai centre in Salem?"\n- **Application status & Scam check**: Paste a tracking ID or suspicious message.',
+      trace: [{ tool: 'greeting_helper', input: { query: trimmedMsg }, output: { greeted: true } }]
+    };
+  }
+
+  // 0C. Central Government scheme guard
+  if (/\b(pm[- ]?kisan|pm[- ]?awas|pmay|ayushman bharat|pm[- ]?jay|ujjwala|atal pension|sukanya samriddhi|pradhan mantri|central government|union government|modi scheme)\b/i.test(lowerMsg) || /மத்திய அரசு|பிரதமர் திட்டம்/u.test(trimmedMsg)) {
+    return {
+      answer: isTa
+        ? 'இந்த உதவியாளர் **தமிழ்நாடு மாநில அரசு** நலத்திட்டங்களை மட்டுமே உள்ளடக்கியது (மத்திய அரசு திட்டங்கள் இதில் இல்லை). தமிழ்நாடு மாநிலத் திட்டங்களான கலைஞர் மகளிர் உரிமைத் தொகை, புதுமைப் பெண், உழவர் பாதுகாப்புத் திட்டம் அல்லது CMCHIS பற்றி கேட்கலாம்.'
+        : 'This assistant covers **Tamil Nadu State Government** welfare schemes only (not Central Government schemes). You can ask about Tamil Nadu state schemes such as Kalaignar Magalir Urimai Thogai, Pudhumai Penn, Uzhavar Pathukappu Thittam, or CMCHIS.',
+      trace: [{ tool: 'scope_guard', input: { scope: 'tn_state_only' }, output: { central_scheme_rejected: true } }]
+    };
+  }
 
   // Application Tracking Check (if tracking code present)
   let appStatusResult = null;
-  const appIdMatch = message.match(/(?:DEMO-APP-|APP-)?(\d{4,})/i) || message.match(/DEMO-APP-\d+/i);
-  if (appIdMatch && (lowerMsg.includes('status') || lowerMsg.includes('track') || lowerMsg.includes('நிலை') || lowerMsg.includes('விண்ணப்ப'))) {
-    const targetId = appIdMatch[0].startsWith('DEMO-APP-') ? appIdMatch[0] : (appIdMatch[0].startsWith('APP-') ? appIdMatch[0] : `DEMO-APP-${appIdMatch[1]}`);
+  const appIdMatch = trimmedMsg.match(/(?:DEMO-APP-|APP-)(\d{3,})/i) || (/(status|track|நிலை|விண்ணப்ப)/i.test(lowerMsg) && trimmedMsg.match(/\b(\d{4,})\b/));
+  if (appIdMatch) {
+    const targetId = /DEMO-APP-|APP-/i.test(appIdMatch[0]) ? appIdMatch[0].toUpperCase() : `DEMO-APP-${appIdMatch[1]}`;
     appStatusResult = await toolGetApplicationStatus({ application_id: targetId, user_id, user_role });
     trace.push({ tool: 'get_application_status', input: { application_id: targetId }, output: appStatusResult });
+    if (appStatusResult.error) {
+      return {
+        answer: isTa
+          ? `⚠️ ${appStatusResult.error.includes('Access denied') ? 'அணுகல் மறுக்கப்பட்டது: இந்த விண்ணப்பம் வேறொரு பயனருக்குச் சொந்தமானது.' : `விண்ணப்பம் '${targetId}' கண்டறியப்படவில்லை.`}`
+          : `⚠️ ${appStatusResult.error}`,
+        trace
+      };
+    }
+    return {
+      answer: isTa
+        ? `📋 **விண்ணப்பக் கண்காணிப்பு நிலை:**\n\nவிண்ணப்ப எண்: **${appStatusResult.demo_reference_id}** (${appStatusResult.scheme_name_ta})\n**தற்போதைய நிலை:** ${appStatusResult.current_status}\n\n${appStatusResult.summary_ta}`
+        : `📋 **Application Status Report:**\n\nApplication ID: **${appStatusResult.demo_reference_id}** (${appStatusResult.scheme_name_en})\n**Current Status:** ${appStatusResult.current_status}\n\n${appStatusResult.summary_en}`,
+      trace
+    };
+  }
+
+  // 0D. Scam message check in chat
+  if (/\b(pay rs|registration fee|processing fee|share.*otp|aadhaar otp|bank pin|bit\.ly|tinyurl|scam|fraud|fake)\b/i.test(lowerMsg) || /கட்டணம் செலுத்த|மோசடி|போலி/u.test(trimmedMsg)) {
+    const verifiedSchemes = loadVerifiedSchemes();
+    const scamRes = analyzeScamText(trimmedMsg, verifiedSchemes);
+    trace.push({ tool: 'scam_check', input: { text_length: trimmedMsg.length }, output: { verdict: scamRes.verdict, score: scamRes.score } });
+    if (scamRes.verdict !== 'no_red_flags_found') {
+      const reasonsText = scamRes.reasons.map(r => `- ${isTa ? r.ta : r.en}`).join('\n');
+      return {
+        answer: isTa
+          ? `🚨 **எச்சரிக்கை (${scamRes.verdict} | இடர் மதிப்பெண்: ${scamRes.score}/100):**\n\nஇந்த செய்தி சந்தேகத்திற்கிடமானதாக / மோசடியாகத் தெரிகிறது:\n${reasonsText}\n\n⚠️ **OTP, PIN, கடவுச்சொல் அல்லது வங்கி விவரங்களை யாருடனும் பகிர வேண்டாம்.** தமிழ்நாடு அரசுத் திட்டங்களுக்கு பதிவுக் கட்டணம் இல்லை. சைபர் உதவி எண் **1930** ஐ அழைக்கவும்.`
+          : `🚨 **Scam Alert (${scamRes.verdict} | Risk Score: ${scamRes.score}/100):**\n\nThis message shows red flags:\n${reasonsText}\n\n⚠️ **Do not share OTP, PIN, password, or banking credentials.** Real Tamil Nadu Government schemes never charge registration fees. Report fraud at **1930** or use the **Scam Check** tab.`,
+        trace
+      };
+    }
+  }
+
+  // 0E. Nearby office lookup in chat
+  if (/\b(e-?sevai|esevai|taluk office|collectorate|nearest office|nearby office|ration shop)\b/i.test(lowerMsg) || /இ-சேவை|வட்டாட்சியர்|ஆட்சியர் அலுவலகம்|அருகிலுள்ள மையம்/u.test(trimmedMsg)) {
+    const attrs = extractCitizenAttributes(trimmedMsg);
+    let officeType = 'all';
+    if (/e-?sevai|esevai|இ-சேவை/i.test(lowerMsg)) officeType = 'esevai';
+    else if (/taluk|வட்டாட்சியர்/i.test(lowerMsg)) officeType = 'taluk_office';
+    else if (/collectorate|ஆட்சியர்/i.test(lowerMsg)) officeType = 'collectorate';
+    else if (/ration|நியாயவிலை/i.test(lowerMsg)) officeType = 'ration_shop';
+
+    const dist = attrs.district || 'Chennai';
+    const officeRes = await getNearbyOffices({ district: dist, office_type: officeType });
+    const topOffices = (officeRes.offices || []).slice(0, 3);
+    trace.push({ tool: 'get_nearby_offices', input: { district: dist, office_type: officeType }, output: { count: topOffices.length } });
+
+    if (topOffices.length > 0) {
+      const list = topOffices.map((o, idx) =>
+        `${idx + 1}. **${isTa && o.name_ta ? o.name_ta : o.name_en}**\n   - ${isTa ? 'முகவரி' : 'Address'}: ${isTa && o.address_ta ? o.address_ta : o.address_en}\n   - ${isTa ? 'தொலைபேசி' : 'Phone'}: ${o.phone || 'N/A'} | ${o.hours ? `${o.hours.open}-${o.hours.close}` : '09:30-17:30'}`
+      ).join('\n\n');
+      return {
+        answer: isTa
+          ? `📍 **${dist} மாவட்டத்தில் உள்ள அருகிலுள்ள அரசு மையங்கள் (${officeType}):**\n\n${list}\n\nமேலும் வரைபடத்துடன் பார்க்க **அருகிலுள்ள மையங்கள் (Nearby Offices)** பகுதியைப் பயன்படுத்தவும்.`
+          : `📍 **Nearby Government Offices in ${dist} (${officeType}):**\n\n${list}\n\nOpen the **Nearby Offices** tab for live GPS map and directions.`,
+        trace
+      };
+    }
   }
 
   // 1. Search schemes tool
-  const searchRes = await toolSearchSchemes({ query: message });
-  trace.push({ tool: 'search_schemes', input: { query: message }, output: searchRes });
+  const searchRes = await toolSearchSchemes({ query: trimmedMsg });
+  trace.push({ tool: 'search_schemes', input: { query: trimmedMsg }, output: searchRes });
 
   const retrievedChunks = searchRes.chunks || [];
-  let primarySchemeId = retrievedChunks.length > 0 ? retrievedChunks[0].scheme_id : null;
+  let primarySchemeId = !searchRes.below_threshold && retrievedChunks.length > 0 ? retrievedChunks[0].scheme_id : null;
   let primaryScheme = null;
 
   if (primarySchemeId) {
@@ -1004,12 +1162,12 @@ async function runOrchestrator({ message, language = 'en', user_id, user_role, h
     if (sRes.rows.length > 0) primaryScheme = sRes.rows[0];
   }
 
-  // If scheme not found in current message, look back in recent history
+  // If scheme not found in current message, look back in recent history (for follow-ups like "what documents do I need for that?" or "am I eligible?")
   if (!primaryScheme && history && history.length > 0) {
     for (let i = history.length - 1; i >= 0; i--) {
       const histText = history[i].text || history[i].content || '';
       const histSearch = await toolSearchSchemes({ query: histText });
-      if (histSearch.chunks && histSearch.chunks.length > 0) {
+      if (!histSearch.below_threshold && histSearch.chunks && histSearch.chunks.length > 0) {
         primarySchemeId = histSearch.chunks[0].scheme_id;
         const sRes = await pool.query(`SELECT * FROM schemes WHERE id = $1`, [primarySchemeId]);
         if (sRes.rows.length > 0) {
@@ -1021,7 +1179,36 @@ async function runOrchestrator({ message, language = 'en', user_id, user_role, h
   }
 
   // Check if citizen is EXPLICITLY asking for personal eligibility
-  const isPersonalElig = hasPersonalEligibilityIntent(message) || wasAskedForEligibility(history);
+  const isPersonalElig = hasPersonalEligibilityIntent(trimmedMsg) || wasAskedForEligibility(history);
+  const isMultiSchemeProfileQuery = /\b(which schemes|what schemes|schemes can i get|schemes for me)\b/i.test(lowerMsg) || /எந்த திட்டங்கள்|எனக்கு கிடைக்கும் திட்டங்கள்/u.test(trimmedMsg);
+
+  // ==========================================================================
+  // CASE A0: PROFILE-BASED MULTI-SCHEME ELIGIBILITY DISCOVERY
+  // ==========================================================================
+  if (isPersonalElig && isMultiSchemeProfileQuery) {
+    const combinedText = [...history.map(m => m.text || m.content || ''), trimmedMsg].join(' ');
+    const provided = extractCitizenAttributes(combinedText);
+    const recResult = await findSchemesForProfile(provided, { language: isTa ? 'ta' : 'en', category: 'all', genAI: null });
+    const eligibleMatches = (recResult.recommendations || []).filter(r => {
+      const st = String(r.evaluation?.status || r.status || '').toLowerCase();
+      return st === 'eligible' || st === 'likely eligible' || st === 'likely_eligible';
+    }).slice(0, 6);
+    trace.push({ tool: 'find_schemes_for_profile', input: provided, output: { count: eligibleMatches.length } });
+
+    if (eligibleMatches.length > 0) {
+      const lines = eligibleMatches.map((r, i) => {
+        const sc = r.scheme || r;
+        const st = r.evaluation?.status || r.status || 'Eligible';
+        return `${i + 1}. **${isTa && sc.name_ta ? sc.name_ta : sc.name_en}** (${st})\n   - ${isTa ? 'நன்மை' : 'Benefit'}: ${isTa && sc.benefit_ta ? sc.benefit_ta : (sc.benefit_en || sc.benefits_en || '')}\n   - ${isTa ? 'இணையதளம்' : 'Official Link'}: [${sc.official_link}](${sc.official_link})`;
+      }).join('\n\n');
+      return {
+        answer: isTa
+          ? `✅ உங்கள் விவரங்களின் அடிப்படையில் (${Object.entries(provided).map(([k, v]) => `${k}: ${v}`).join(', ')}) பொருந்தும் தமிழ்நாடு திட்டங்கள்:\n\n${lines}\n\n*குறிப்பு: இறுதித் தகுதியை சம்பந்தப்பட்ட அதிகாரப்பூர்வ இணையதளத்தில் உறுதிப்படுத்தவும்.*`
+          : `✅ Based on your details (${Object.entries(provided).map(([k, v]) => `${k}: ${v}`).join(', ')}), here are matching Tamil Nadu schemes:\n\n${lines}\n\n*Note: Please confirm your final eligibility on the official website before applying.*`,
+        trace
+      };
+    }
+  }
 
   // ==========================================================================
   // CASE A: TRIGGERED PERSONAL ELIGIBILITY CHECK
@@ -1073,16 +1260,17 @@ async function runOrchestrator({ message, language = 'en', user_id, user_role, h
     });
 
     let answer = "";
+    const confirmUrl = primaryScheme.official_link || 'https://tn.gov.in/schemes';
     if (isEligible) {
       answer = isTa
-        ? `✅ **நீங்கள் குறிப்பிட்ட விவரங்களின்படி ${primaryScheme.name_ta} திட்டத் தகுதிகளைப் பூர்த்தி செய்கிறீர்கள்.**\n\n*(ஒருமுறை உரையாடல் சரிபார்ப்பு மட்டுமே. உங்கள் சுயவிவரத்தில் எதுவும் சேமிக்கப்படவில்லை.)*`
-        : `✅ **You meet the requirements you provided** for **${primaryScheme.name_en}**.\n\n*(One-time in-conversation check. No data has been saved to your profile.)*`;
+        ? `✅ **நீங்கள் குறிப்பிட்ட விவரங்களின்படி ${primaryScheme.name_ta} திட்டத் தகுதிகளைப் பூர்த்தி செய்கிறீர்கள்.**\n\n*(ஒருமுறை உரையாடல் சரிபார்ப்பு மட்டுமே. தயவுசெய்து [அதிகாரப்பூர்வ இணையதளத்தில்](${confirmUrl}) இறுதி தகுதியை உறுதிப்படுத்தவும்.)*`
+        : `✅ **You meet the requirements you provided** for **${primaryScheme.name_en}**.\n\n*(One-time in-conversation check. Please confirm your final eligibility on the [official website](${confirmUrl}).)*`;
     } else {
       const failListEn = mismatches.map(m => `❌ **Doesn't match on ${m.field_en}** (Required: ${m.required_en}, you provided: ${m.provided})`).join('\n');
       const failListTa = mismatches.map(m => `❌ **${m.field_ta} பொருந்தவில்லை** (தேவை: ${m.required_ta}, நீங்கள் குறிப்பிட்டது: ${m.provided})`).join('\n');
       answer = isTa
-        ? `${failListTa} — **${primaryScheme.name_ta}**.\n\n*(ஒருமுறை உரையாடல் சரிபார்ப்பு மட்டுமே. உங்கள் சுயவிவரத்தில் எதுவும் சேமிக்கப்படவில்லை.)*`
-        : `${failListEn} for **${primaryScheme.name_en}**.\n\n*(One-time in-conversation check. No data has been saved to your profile.)*`;
+        ? `${failListTa} — **${primaryScheme.name_ta}**.\n\n*(ஒருமுறை உரையாடல் சரிபார்ப்பு மட்டுமே. தயவுசெய்து [அதிகாரப்பூர்வ இணையதளத்தில்](${confirmUrl}) இறுதி தகுதியை உறுதிப்படுத்தவும்.)*`
+        : `${failListEn} for **${primaryScheme.name_en}**.\n\n*(One-time in-conversation check. Please confirm your final eligibility on the [official website](${confirmUrl}).)*`;
     }
 
     // Check for context-aware notifications tied to chatbot scheme search
@@ -1179,6 +1367,18 @@ Answer:`;
         ? `📋 **விண்ணப்பக் கண்காணிப்பு நிலை:**\n\nவிண்ணப்ப எண்: **${appStatusResult.demo_reference_id}** (${appStatusResult.scheme_name_ta})\n**தற்போதைய நிலை:** ${appStatusResult.current_status}\n\n${appStatusResult.summary_ta}`
         : `📋 **Application Status Report:**\n\nApplication ID: **${appStatusResult.demo_reference_id}** (${appStatusResult.scheme_name_en})\n**Current Status:** ${appStatusResult.current_status}\n\n${appStatusResult.summary_en}`;
     } else if (primaryScheme) {
+      const isDiscoveryList = /\b(what schemes|which schemes|schemes for|list schemes|schemes are there|available schemes)\b/i.test(lowerMsg) || /திட்டங்கள் உள்ளன|என்ன திட்டங்கள்/u.test(trimmedMsg);
+      if (isDiscoveryList && detailedSchemes.length > 1) {
+        if (isTa) {
+          answer = `### தொடர்புடைய தமிழ்நாடு அரசுத் திட்டங்கள்:\n\n` +
+            detailedSchemes.map((s, i) => `${i + 1}. **${s.name_ta}** (${s.department})\n   - ${s.benefits_ta || s.benefits_en}\n   - 🔗 [${s.official_link || 'https://tn.gov.in/schemes'}](${s.official_link || 'https://tn.gov.in/schemes'})`).join('\n\n') +
+            `\n\nமேலும் விவரங்கள் அல்லது தகுதியை அறிய திட்டத்தின் பெயரைக் கேளுங்கள்.`;
+        } else {
+          answer = `### Relevant Tamil Nadu State Government Schemes:\n\n` +
+            detailedSchemes.map((s, i) => `${i + 1}. **${s.name_en}** (${s.department})\n   - ${s.benefits_en || s.benefits_ta}\n   - 🔗 [${s.official_link || 'https://tn.gov.in/schemes'}](${s.official_link || 'https://tn.gov.in/schemes'})`).join('\n\n') +
+            `\n\nAsk about any specific scheme above for full documents and step-by-step application steps.`;
+        }
+      } else {
       const rules = typeof primaryScheme.eligibility_rules === 'string' ? JSON.parse(primaryScheme.eligibility_rules) : (primaryScheme.eligibility_rules || {});
       const ageTextEn = rules.min_age !== undefined || rules.max_age !== undefined ? `${rules.min_age || 0} to ${rules.max_age || 100} years` : 'No specific age limit';
       const ageTextTa = rules.min_age !== undefined || rules.max_age !== undefined ? `${rules.min_age || 0} முதல் ${rules.max_age || 100} வயது வரை` : 'குறிப்பிட்ட வயது வரம்பு இல்லை';
@@ -1215,6 +1415,7 @@ Answer:`;
           `**Required Documents:**\n${docs}\n\n` +
           `**Application Procedure:**\n${procRes ? procRes.application_process_en : 'Apply through nearest e-Seva centre or official government portal.'}\n\n` +
           `🔗 **Official Application Link:** [${procRes ? procRes.official_link : 'https://tn.gov.in/schemes'}](${procRes ? procRes.official_link : 'https://tn.gov.in/schemes'})`;
+      }
       }
     } else {
       answer = isTa
@@ -1374,10 +1575,13 @@ app.post('/api/auth/login', async (req, res) => {
 
 app.post('/api/chat', optionalAuthMiddleware, async (req, res) => {
   try {
-    const { message, language, history } = req.body;
+    const { message, language, history } = req.body || {};
+    if (!message || typeof message !== 'string' || !message.trim()) {
+      return res.status(400).json({ error: "Message is required." });
+    }
     const userId = req.user ? req.user.id : null;
     const userRole = req.user ? req.user.role : null;
-    const result = await runOrchestrator({ message, language, user_id: userId, user_role: userRole, history });
+    const result = await runOrchestrator({ message: message.slice(0, 5000), language, user_id: userId, user_role: userRole, history });
     res.json(result);
   } catch (e) {
     console.error("[Chat API Processing Error]", e);
@@ -1392,9 +1596,14 @@ app.get('/api/schemes', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-app.get('/api/schemes/:id', async (req, res) => {
+app.get('/api/schemes/:id', async (req, res, next) => {
+  if (req.params.id === 'recommended') return next();
   try {
-    const sRes = await pool.query(`SELECT * FROM schemes WHERE id = $1`, [req.params.id]);
+    const schemeId = Number(req.params.id);
+    if (!Number.isInteger(schemeId) || schemeId <= 0) {
+      return res.status(404).json({ error: "Scheme not found" });
+    }
+    const sRes = await pool.query(`SELECT * FROM schemes WHERE id = $1`, [schemeId]);
     if (sRes.rows.length === 0) return res.status(404).json({ error: "Scheme not found" });
     res.json(sRes.rows[0]);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1659,7 +1868,11 @@ app.post('/api/applications', authMiddleware, async (req, res) => {
 app.patch('/api/applications/:id/status', authMiddleware, async (req, res) => {
   try {
     if (req.user.role !== 'admin') return res.status(403).json({ error: "Admin required" });
-    const { new_stage, remarks } = req.body;
+    const new_stage = req.body.new_stage || req.body.status;
+    const { remarks } = req.body;
+    if (!new_stage || typeof new_stage !== 'string') {
+      return res.status(400).json({ error: "new_stage is required" });
+    }
     const appId = req.params.id;
     const aRes = await pool.query(`SELECT * FROM applications WHERE id = $1 OR demo_reference_id = $2`, [isNaN(Number(appId)) ? -1 : Number(appId), appId]);
     if (aRes.rows.length === 0) return res.status(404).json({ error: "Not found" });
@@ -1705,6 +1918,7 @@ app.post('/api/voice/speak', async (req, res) => {
 
 app.get('/api/admin/pending-schemes', authMiddleware, async (req, res) => {
   try {
+    if (req.user.role !== 'admin') return res.status(403).json({ error: "Admin required" });
     const pRes = await pool.query(`SELECT * FROM schemes WHERE status = 'pending_review'`);
     res.json(pRes.rows);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1724,6 +1938,7 @@ app.post('/api/admin/approve-scheme/:id', authMiddleware, async (req, res) => {
 
 app.post('/api/admin/trigger-scraper', authMiddleware, async (req, res) => {
   try {
+    if (req.user.role !== 'admin') return res.status(403).json({ error: "Admin required" });
     const result = await scrapeTNSchemes();
     res.json({ message: "Scraper executed", result });
   } catch (e) { res.status(500).json({ error: e.message }); }

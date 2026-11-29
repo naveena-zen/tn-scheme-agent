@@ -366,7 +366,7 @@ export default function App() {
       </main>
 
       {/* Mobile Tab Row (Visible on small screens) */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-slate-950/95 backdrop-blur-xl border-t border-slate-800 px-2 py-1.5 flex items-center justify-around shadow-2xl">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-slate-950/95 backdrop-blur-xl border-t border-slate-800 px-1 py-1.5 flex items-center justify-around overflow-x-auto shadow-2xl">
         <button
           onClick={() => setActiveTab('chat')}
           className={`flex flex-col items-center py-1 px-1.5 rounded-lg text-[10px] font-medium transition ${activeTab === 'chat' ? 'text-emerald-400 font-bold' : 'text-slate-400 hover:text-slate-200'}`}
@@ -409,6 +409,15 @@ export default function App() {
           <MapPin size={17} />
           <span className="truncate max-w-[48px]">{t('nearby_offices_tab')}</span>
         </button>
+        {user && user.role === 'admin' && (
+          <button
+            onClick={() => setActiveTab('admin')}
+            className={`flex flex-col items-center py-1 px-1.5 rounded-lg text-[10px] font-medium transition ${activeTab === 'admin' ? 'text-amber-400 font-bold' : 'text-amber-500/80 hover:text-amber-300'}`}
+          >
+            <Shield size={17} />
+            <span className="truncate max-w-[48px]">{t('admin_tab')}</span>
+          </button>
+        )}
       </nav>
 
       <footer className="border-t border-slate-900 bg-slate-950 py-4 text-center text-xs text-slate-500">
