@@ -82,7 +82,7 @@ scheme assistant/
 
 ---
 
-## 🔑 Environment Variables (`.env`)
+## Environment Variables (`.env`)
 
 Create a `.env` file inside `backend/` (or copy `.env.example`):
 
