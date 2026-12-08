@@ -29,7 +29,7 @@ The system leverages Retrieval-Augmented Generation (RAG) over vector-embedded T
 
 ---
 
-## 🏗️ Implemented Project Structure
+## Implemented Project Structure
 
 The project has been consolidated into a minimal, clean, highly maintainable file structure:
 
