@@ -54,7 +54,7 @@ scheme assistant/
 
 ---
 
-## ✨ Implemented Core Features
+## Implemented Core Features
 
 1. **Agentic AI & Native Function Calling**:
    - Executes multi-step tool calls (`search_schemes` → `check_eligibility` → `get_required_documents` → `get_application_status`).
