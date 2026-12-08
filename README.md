@@ -12,7 +12,7 @@ The system leverages Retrieval-Augmented Generation (RAG) over vector-embedded T
 
 ---
 
-## 💻 Tech Stack & Role of Each Technology
+## Tech Stack & Role of Each Technology
 
 | Technology | Category | Role & Function in Project |
 | :--- | :--- | :--- |
