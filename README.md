@@ -4,7 +4,7 @@ An **Agentic AI + RAG System** (with a supporting React.js + Tailwind CSS web ap
 
 ---
 
-## 🎯 Project Objective
+## Project Objective
 
 The primary objective of this project is to bridge the accessibility gap between Tamil Nadu citizens and state government welfare schemes by providing an autonomous, multi-lingual (English & Tamil) AI agent. 
 
